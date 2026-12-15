@@ -1631,11 +1631,20 @@ const getWeeksInMonth = (year, month) => {
 // --- HOOK DE PERSISTENCIA (Local Storage) ---
 function useStickyState(defaultValue, key) {
   const [value, setValue] = useState(() => {
-    const stickyValue = window.localStorage.getItem(key);
-    return stickyValue !== null ? JSON.parse(stickyValue) : defaultValue;
+    try {
+      const stickyValue = window.localStorage.getItem(key);
+      return stickyValue !== null ? JSON.parse(stickyValue) : defaultValue;
+    } catch (error) {
+      console.warn(`Error reading localStorage key "${key}":`, error);
+      return defaultValue;
+    }
   });
   useEffect(() => {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch (error) {
+      console.warn(`Error writing localStorage key "${key}" (quota exceeded or blocked):`, error);
+    }
   }, [key, value]);
   return [value, setValue];
 }
@@ -2706,70 +2715,67 @@ export default function TradingJournalApp() {
   const handleImageUpload = async (files) => {
     const imageFiles = Array.from(files).filter(file => file.type.startsWith('image/'));
     if (imageFiles.length === 0) return;
-    
+
     const { useSupabase, userId } = await getStorageMode();
     const newImages = [];
-    let loadedCount = 0;
-    
+    const uploadErrors = [];
+    const MAX_STORAGE_FILE_SIZE = 5 * 1024 * 1024; // 5 MB (matches Supabase bucket limit)
+    const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
+
+    const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => resolve(event.target.result);
+      reader.onerror = () => reject(new Error(`No se pudo leer "${file.name}"`));
+      reader.readAsDataURL(file);
+    });
+
     for (const file of imageFiles) {
       try {
         if (useSupabase && userId) {
-          // Upload to Supabase Storage
+          if (!ALLOWED_MIME_TYPES.includes(file.type.toLowerCase())) {
+            uploadErrors.push(`"${file.name}": formato no soportado (usa JPG o PNG).`);
+            continue;
+          }
+          if (file.size > MAX_STORAGE_FILE_SIZE) {
+            const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+            uploadErrors.push(`"${file.name}" (${sizeMb} MB) supera el límite de 5 MB.`);
+            continue;
+          }
+
+          // Upload to Supabase Storage without falling back to oversized base64
           const { url, error } = await uploadImageToStorage(file, userId);
-          if (error) {
+          if (error || !url) {
             console.error('Error uploading image:', error);
-            // Fallback to base64 for this image
-            const reader = new FileReader();
-            reader.onload = (event) => {
-              newImages.push({ 
-                id: Date.now() + Math.random(), 
-                src: event.target.result 
-              });
-              loadedCount++;
-              if (loadedCount === imageFiles.length) {
-                const updatedImages = [...motivationalImages, ...newImages];
-                setMotivationalImages(updatedImages);
-                saveAllJournalData({ motivationalImages: updatedImages });
-              }
-            };
-            reader.readAsDataURL(file);
+            uploadErrors.push(`"${file.name}": ${error?.message || 'error al subir a Storage'}`);
           } else {
-            // Successfully uploaded to storage
-            newImages.push({ 
-              id: Date.now() + Math.random(), 
-              src: url 
+            newImages.push({
+              id: Date.now() + Math.random(),
+              src: url
             });
-            loadedCount++;
           }
         } else {
-          // Fallback to base64 if upload fails
-          const reader = new FileReader();
-          reader.onload = (event) => {
-            newImages.push({ 
-              id: Date.now() + Math.random(), 
-              src: event.target.result 
-            });
-            loadedCount++;
-          };
-          reader.readAsDataURL(file);
+          // Local / Demo mode only: store as base64
+          const dataUrl = await readFileAsDataUrl(file);
+          newImages.push({
+            id: Date.now() + Math.random(),
+            src: dataUrl
+          });
         }
       } catch (error) {
         console.error('Error processing image:', error);
-        loadedCount++;
+        uploadErrors.push(`"${file.name}": ${error?.message || 'error al procesar la imagen'}`);
       }
     }
-    
-    // Wait for all images to process
-    const checkComplete = setInterval(() => {
-      if (loadedCount === imageFiles.length) {
-        clearInterval(checkComplete);
-        if (newImages.length > 0) {
-          const updatedImages = [...motivationalImages, ...newImages];
-          setMotivationalImages(updatedImages);
-          saveAllJournalData({ motivationalImages: updatedImages });
-        }
-      }
-    }, 100);
+
+    if (newImages.length > 0) {
+      const updatedImages = [...motivationalImages, ...newImages];
+      setMotivationalImages(updatedImages);
+      await saveAllJournalData({ motivationalImages: updatedImages });
+    }
+
+    if (uploadErrors.length > 0) {
+      alert(`No se pudieron subir algunas imágenes:\n\n${uploadErrors.join('\n')}`);
+    }
   };
 
   // Drag & Drop
